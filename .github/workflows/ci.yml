@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: pytest unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --all-extras --python 3.11
+
+      - name: Run pytest
+        run: uv run pytest -q
+
+  golden-gate:
+    name: golden eval gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --all-extras --python 3.11
+
+      # 门禁模式：pass rate < 90% 时 runner 返回退出码 1，整条 job 变红。
+      # 评测全程用假模型，0 API 费用，不依赖任何密钥。
+      - name: Run golden eval (gate)
+        run: uv run python evals/eval_runner.py
+
+      # 评测报告作为 artifact 留下：失败时能逐条看 want/got，不用本地重跑。
+      - name: Upload eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-eval-report
+          path: report.json
+          if-no-files-found: warn
