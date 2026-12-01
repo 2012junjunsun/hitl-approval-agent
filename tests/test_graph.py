@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +25,7 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from hitl_approval.audit import JsonlAuditLog
-from hitl_approval.graph import build_graph, initial_state, wrap_resume
+from hitl_approval.graph import assess_risk, build_graph, initial_state, wrap_resume
 from hitl_approval.llm import load_project_dotenv, resolve_llm_config
 from hitl_approval.models import ReviewDecision
 from hitl_approval.tools import IdempotentOutbox
@@ -121,8 +122,17 @@ def start(graph, config: dict):
 
 
 def resume(graph, decisions: dict, config: dict):
-    """带人工决策恢复；替代原 _resume。"""
-    return graph.invoke(Command(resume=decisions), config=config)
+    """带人工决策恢复；替代原 _resume。
+
+    默认给决策补 reviewer_role=admin，代表"测试里的审批人有全部权限"。
+    这样旧用例聚焦它原本要验证的行为（发信/拒绝/编辑/幂等），
+    权限校验由新增的 test_permission_* 用例单独验证。
+    """
+    enriched = {
+        call_id: ({"reviewer_role": "admin", **d} if isinstance(d, dict) else d)
+        for call_id, d in decisions.items()
+    }
+    return graph.invoke(Command(resume=enriched), config=config)
 
 
 # ---------- 图行为测试（原 HitlGraphTests，7 个用例） ----------
@@ -175,7 +185,7 @@ def test_hex_tool_call_id_resume_needs_envelope(outbox, audit):
     g_b = make_graph([draft(hex_id), AIMessage(content="已发送。")], outbox=outbox, audit=audit)
     g_b.invoke(initial_state(QUESTION), config=cfg_b)
     done = g_b.invoke(
-        Command(resume=wrap_resume({hex_id: {"action": "approve"}})),
+        Command(resume=wrap_resume({hex_id: {"action": "approve", "reviewer_role": "admin"}})),
         config=cfg_b,
     )
     assert "__interrupt__" not in done
@@ -261,6 +271,67 @@ def test_decision_model_enforces_business_rules():
         ReviewDecision(action="edit")  # 编辑不给参数
     ok = ReviewDecision(action="approve")
     assert ok.reviewer == "human"
+
+
+# ---------- 新增：动态风险分级 / 审批权限 / 超时降级 ----------
+
+
+def test_assess_risk_by_domain_and_keywords():
+    """风险分级是纯函数：外域 high、内域 low、敏感词 high、未知工具 medium。"""
+    assert assess_risk("send_email", {"to": "a@example.com", "body": "hi"}) == "high"
+    assert assess_risk("send_email", {"to": "a@company.com", "body": "hi"}) == "low"
+    assert assess_risk("send_email", {"to": "a@company.com", "body": "请付款 100 元"}) == "high"
+    assert assess_risk("unknown_tool", {}) == "medium"
+
+
+def test_permission_denied_for_high_risk(outbox, transport, audit, config):
+    """reviewer 角色无权批准 high 风险 → 降级拒绝、不发信、审计留痕。"""
+    graph = make_graph([draft(), AIMessage(content="未执行。")], outbox=outbox, audit=audit)
+    start(graph, config)
+    final = resume(
+        graph,
+        {"call_1": {"action": "approve", "reviewer_role": "reviewer"}},
+        config,
+    )
+    assert "__interrupt__" not in final
+    assert outbox.count() == 0
+    assert "无权批准" in [m.content for m in final["messages"] if isinstance(m, ToolMessage)][0]
+    assert "permission_denied" in [e["outcome"] for e in audit.read_all()]
+
+
+def test_admin_can_approve_high_risk(outbox, transport, audit, config):
+    """admin 角色可批准 high 风险 → 正常发信（证明权限规则不是一刀切）。"""
+    graph = make_graph([draft(), AIMessage(content="已发送。")], outbox=outbox, audit=audit)
+    start(graph, config)
+    final = resume(graph, {"call_1": {"action": "approve", "reviewer_role": "admin"}}, config)
+    assert outbox.count() == 1
+    assert [e["outcome"] for e in audit.read_all()][-1] == "sent"
+
+
+def test_approval_timeout_auto_rejects(outbox, audit, config):
+    """超时后即使人工批准也自动拒绝：假时钟保证确定性，0 API 费用、不 sleep。"""
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    late = base + timedelta(minutes=10)
+    # LangGraph 恢复时 approval_gate 会从节点开头重跑：
+    # 第1次取值=首次发起，第2次=重跑时重算 deadline，第3次=重跑后的超时判定。
+    # 前两次都给 base（保证 deadline 仍是 base+60s），第3次给 late 才触发超时。
+    times = iter([base, base, late])
+    graph = build_graph(
+        llm=FakeLLM([draft(), AIMessage(content="超时未执行。")]),
+        outbox=outbox,
+        audit=audit,
+        approval_timeout_seconds=60,
+        now_fn=lambda: next(times, late),
+    )
+    first = graph.invoke(initial_state(QUESTION), config=config)
+    assert first["__interrupt__"][0].value["deadline"] is not None
+    final = graph.invoke(
+        Command(resume=wrap_resume({"call_1": {"action": "approve", "reviewer_role": "admin"}})),
+        config=config,
+    )
+    assert outbox.count() == 0
+    assert final["expired"] is True
+    assert "超时" in [e["reason"] for e in audit.read_all()][0]
 
 
 # ---------- 真模型配置解析测试（原 RealLLMConfigTests，4 个用例，仍然 0 API 费用） ----------

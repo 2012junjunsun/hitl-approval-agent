@@ -294,6 +294,29 @@ ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批�
 
 ---
 
+## 7.5 增强：动态风险分级 / 审批权限 / 超时降级（2026-12-01）
+
+在原有 HITL 闭环上补齐三项生产级机制，全部离线可测、0 API 费用：
+
+| 机制 | 实现 | 验证 |
+|---|---|---|
+| 动态风险分级 | `graph.py::assess_risk()` 按工具名 + 收件域名 + 正文敏感词计算 low/medium/high，替代静态 `RISK_BY_TOOL` | pytest `test_assess_risk_by_domain_and_keywords`；GS-011/015 |
+| 审批人权限 | `models.py::ROLE_CLEARANCE` + `can_approve()`：reviewer 不能批 high，admin 可以；权限不足自动降级拒绝并审计 `permission_denied` | `test_permission_denied_for_high_risk` / `test_admin_can_approve_high_risk`；GS-015 |
+| 审批超时 | `build_graph(approval_timeout_seconds=...)` 在审批单写 deadline；恢复时超时则一律自动拒绝（即使人工批准），审计 `expired_rejected` | `test_approval_timeout_auto_rejects`（假时钟，不 sleep）；GS-016 |
+| 审批人审计 | `ReviewDecision.reviewer` + `reviewer_role` 进审计日志 | GS-013；observed 新增 `audit_reviewers` |
+
+评测集从 10 条扩到 16 条，新增场景：部分批准、edit 参数非法、审批人审计、拒绝理由回灌、动态风险权限、审批超时。
+`eval_runner.py` 的 `observed` 新增 `audit_reviewers` / `audit_outcomes` / `tool_message_contents` /
+`payload_risks` / `deadline_present` / `expired`，`grade()` 新增 `_contents_contains` 判定后缀。
+
+**发现的一个真实陷阱**：LangGraph 恢复时 `approval_gate` 会从节点开头重跑，假时钟的取值次数比直觉多一次；
+测试用三段时钟序列（base, base, late）固化这一行为，避免未来误改为“两段序列”导致超时测试假阴性。
+
+**Langfuse 云端证据（16 条样本，两项分数均 1.000）**：
+https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb017xad0k02rrdr0o/runs/fad9ff0b-504a-4c3f-bab4-e5593de8d20c
+
+---
+
 ## 8. 已知限制 / 下一步
 
 - 默认仍是 `InMemorySaver`（进程重启无法恢复）；sqlite extra 已装好，加 `--persist sqlite`

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import warnings
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +29,38 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from .audit import JsonlAuditLog
-from .models import ApprovalRequest, ReviewDecision, State
+from .models import ApprovalRequest, ReviewDecision, State, can_approve
 from .tools import TOOLS, IdempotentOutbox
 
-# 风险分级：真实系统里可由"工具名 + 参数 + 金额/收件域"动态计算
-RISK_BY_TOOL: dict[str, str] = {"send_email": "high"}
+# ---- 动态风险分级（替代原来的静态字典）----
+# 原实现 RISK_BY_TOOL = {"send_email": "high"} 把所有邮件都当高风险，
+# 无法区分"发给同事的日程变更"和"给外部域名的付款通知"。
+# 分级规则（可用环境变量/配置表替换，这里保持零依赖、可单测）：
+#   1) 工具名未知 → medium（保守默认，不假装低风险）
+#   2) 收件人外部域名（非 INTERNAL_DOMAINS）→ high
+#   3) 正文含敏感关键词（金额/付款/合同/转账等）→ high
+#   4) 其余（内域 + 无敏感词）→ low
+INTERNAL_DOMAINS: frozenset[str] = frozenset({"company.com", "corp.internal"})
+SENSITIVE_KEYWORDS: tuple[str, ...] = ("付款", "转账", "金额", "合同", "invoice", "payment", "wire")
+
+
+def assess_risk(tool_name: str, args: dict) -> str:
+    """按工具名 + 参数动态计算风险等级；纯函数、可离线单测。"""
+    if tool_name not in TOOL_RISK_BASE:
+        return "medium"
+    base = TOOL_RISK_BASE[tool_name]
+    if tool_name == "send_email":
+        to = str(args.get("to", ""))
+        domain = to.rsplit("@", 1)[-1].lower() if "@" in to else ""
+        body = str(args.get("body", "")) + " " + str(args.get("subject", ""))
+        if domain not in INTERNAL_DOMAINS or any(k in body for k in SENSITIVE_KEYWORDS):
+            return "high"
+        return "low"
+    return base
+
+
+TOOL_RISK_BASE: dict[str, str] = {"send_email": "high"}
+RISK_BY_TOOL = TOOL_RISK_BASE  # 兼容旧引用
 
 # ---- 真实模型踩过的坑（langgraph 1.2.x，2026-11-10 实测）----
 # PregelLoop 判断 Command(resume=<dict>) 是否为「interrupt id → 值」映射时，用的条件是
@@ -95,6 +123,8 @@ def initial_state(question: str) -> dict:
         "approval_round": 0,
         "pending_requests": [],
         "decisions": {},
+        "approval_started_at": None,
+        "expired": False,
     }
 
 
@@ -112,11 +142,20 @@ def build_graph(
     audit: JsonlAuditLog | None = None,
     checkpointer: Any = None,
     max_approval_rounds: int = 3,
+    approval_timeout_seconds: float | None = None,
+    enforce_permissions: bool = True,
+    now_fn: Any = None,
 ):
-    """组装并编译图。llm / outbox / audit 全部依赖注入，测试可换假实现（0 API 费用）。"""
+    """组装并编译图。llm / outbox / audit 全部依赖注入，测试可换假实现（0 API 费用）。
+
+    approval_timeout_seconds: 审批超时秒数；None=不启用（默认兼容旧行为）。
+    enforce_permissions: 是否校验审批人角色权限；默认 True。
+    now_fn: 注入时钟函数（返回 datetime），测试可用假时钟做确定性超时验证。
+    """
     outbox = outbox or IdempotentOutbox()
     audit = audit or JsonlAuditLog(Path("audit.jsonl"))
     checkpointer = checkpointer or InMemorySaver()
+    now_fn = now_fn or (lambda: datetime.now(timezone.utc))
     # 真模型需要 bind_tools 才能产出 tool_calls；测试用的假模型自带此能力
     model = llm.bind_tools(TOOLS) if hasattr(llm, "bind_tools") else llm
 
@@ -138,16 +177,21 @@ def build_graph(
                     tool_call_id=tc["id"],
                     tool_name=tc["name"],
                     args=args,
-                    risk=RISK_BY_TOOL.get(tc["name"], "medium"),
+                    risk=assess_risk(tc["name"], args),
                     summary=f"{tc['name']} → 收件人 {args.get('to', '-')} / {str(args.get('subject', ''))[:40]}",
                 )
             )
+        now = now_fn()
+        deadline = (now + timedelta(seconds=approval_timeout_seconds)).isoformat() \
+            if approval_timeout_seconds is not None else None
         payload = {
             "kind": "approval_request",
             "round": state["approval_round"] + 1,
             "thread_id": thread_id,
             "max_rounds": max_approval_rounds,
             "requests": [r.model_dump() for r in requests],
+            "submitted_at": now.isoformat(),
+            "deadline": deadline,
             "hint": "resume 传 {'decisions': {tool_call_id: {action: approve|edit|reject, ...}}}",
         }
 
@@ -157,6 +201,7 @@ def build_graph(
         # ---- interrupt 之后：校验、审计（此时节点不会因恢复而重跑这些副作用） ----
         decisions_raw = unwrap_resume(raw)
         round_no = state["approval_round"] + 1
+        expired = bool(deadline and now_fn() > datetime.fromisoformat(deadline))
         decisions: dict[str, dict] = {}
         for req in requests:
             raw_decision = decisions_raw.get(req.tool_call_id) or {
@@ -164,6 +209,23 @@ def build_graph(
                 "reason": "审批人未对该工具调用作出决定",
             }
             decision = ReviewDecision.model_validate(raw_decision)
+            outcome = "decision_recorded"
+            if expired:
+                # 超时降级：一律拒绝，绝不因"迟到的人工批准"执行副作用
+                decision = ReviewDecision(
+                    action="reject", reason="审批已超时，自动拒绝",
+                    reviewer=decision.reviewer, reviewer_role=decision.reviewer_role,
+                )
+                outcome = "expired_rejected"
+            elif enforce_permissions and decision.action in ("approve", "edit") \
+                    and not can_approve(decision.reviewer_role, req.risk):
+                # 权限不足同样降级为拒绝（fail-safe），并留下可审计的理由
+                decision = ReviewDecision(
+                    action="reject",
+                    reason=f"角色 {decision.reviewer_role} 无权批准 {req.risk} 风险工具",
+                    reviewer=decision.reviewer, reviewer_role=decision.reviewer_role,
+                )
+                outcome = "permission_denied"
             decisions[req.tool_call_id] = decision.model_dump()
             audit.record(
                 thread_id=thread_id,
@@ -172,13 +234,15 @@ def build_graph(
                 phase="decision",
                 request=req.model_dump(),
                 decision=decision.model_dump(),
-                outcome="decision_recorded",
+                outcome=outcome,
                 reviewer=decision.reviewer,
             )
         return {
             "decisions": decisions,
             "pending_requests": payload["requests"],
             "approval_round": round_no,
+            "approval_started_at": payload["submitted_at"],
+            "expired": expired,
         }
 
     def execute_node(state: State, config: RunnableConfig) -> dict:

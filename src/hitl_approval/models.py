@@ -38,6 +38,7 @@ class ReviewDecision(BaseModel):
     reason: str = ""                       # 拒绝理由（会回灌给模型，让它知道怎么改）
     edited_args: dict | None = None        # 人工改过的参数，action=edit 时使用
     reviewer: str = "human"                # 谁批的，进审计日志
+    reviewer_role: str = "reviewer"        # 审批人角色，用于风险等级权限校验
 
     @model_validator(mode="after")
     def _validate_business_rules(self) -> "ReviewDecision":
@@ -47,7 +48,25 @@ class ReviewDecision(BaseModel):
         # 业务规则 2：编辑必须给出新参数。
         if self.action == "edit" and not self.edited_args:
             raise ValueError("edit 必须提供 edited_args")
+        # 业务规则 3：批准/编辑必须给出审批人，空串不算（审计要求可追溯）
+        if self.action in ("approve", "edit") and not self.reviewer.strip():
+            raise ValueError("approve/edit 必须提供 reviewer，审计需要知道谁批的")
         return self
+
+
+# 审批人角色 → 可批准的最高风险等级。低权限角色不能批高风险工具。
+# 用有序映射表达"权限等级"：viewer 只能看，reviewer 能批 low/medium，
+# admin 能批全部（含 high）。未知角色一律视为 viewer（fail-safe）。
+ROLE_CLEARANCE: dict[str, frozenset[str]] = {
+    "viewer": frozenset(),
+    "reviewer": frozenset({"low", "medium"}),
+    "admin": frozenset({"low", "medium", "high"}),
+}
+
+
+def can_approve(role: str, risk: str) -> bool:
+    """角色是否有权批准该风险等级；未知角色/未知风险一律拒绝（最小权限原则）。"""
+    return risk in ROLE_CLEARANCE.get(role, frozenset())
 
 
 class State(TypedDict):
@@ -59,3 +78,5 @@ class State(TypedDict):
     approval_round: int                 # 已完成的审批轮数，用于循环保护
     pending_requests: list[dict]        # 本轮审批单（纯 dict，可进 checkpoint）
     decisions: dict[str, dict]          # tool_call_id -> ReviewDecision.model_dump()
+    approval_started_at: str | None     # 审批单发出时刻（ISO 时间），用于超时判定
+    expired: bool                       # 本轮是否因审批超时而自动拒绝
