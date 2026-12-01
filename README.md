@@ -3,7 +3,7 @@
 > LangGraph human-in-the-loop approval gateway for sensitive agent actions.
 > 一个「模型起草邮件 → 人工审批 → 才允许真正发送」的可中断、可恢复审批网关。
 
-项目根目录：本仓库根目录（下文所有命令默认在仓库根目录下执行）
+所有命令默认在本仓库根目录执行。
 
 这是把 （Human-in-the-loop）按真实业务流程重写的工程版：
 数据契约、幂等执行、审计留痕、循环保护、
@@ -41,7 +41,7 @@
 
 ---
 
-## 2. 关键设计（面试能讲的六点 + §7.5 的三项增强机制）
+## 2. 关键设计
 
 | # | 设计 | 为什么 |
 |---|---|---|
@@ -54,8 +54,8 @@
 
 另外：checkpointer 可切换到 `SqliteSaver` / `PostgresSaver`（未装 sqlite 依赖时明确警告并回退
 `InMemorySaver`，**不假装已持久化**）；`llm` / `outbox` / `audit` 全部依赖注入，测试用假模型，
-因此整套测试 **0 API 费用、可重复运行**。正因为 `llm` 是从外面传进来的，学习时可以用
-`--llm real` 把假模型换成硅基流动真模型，**业务代码一行都不用改**（见「用真实模型学习」一节）。
+因此整套测试 **0 API 费用、可重复运行**。通过 `--llm real` 可将离线模型切换为
+OpenAI 兼容的线上模型，**业务代码无需改动**（见「接入真实模型」一节）。
 
 ---
 
@@ -64,15 +64,15 @@
 ```
 hitl-approval-agent/
 ├── README.md                     本文件
-├── pyproject.toml                包定义 + 可选 sqlite / dev / real / homework 依赖
+├── pyproject.toml                包定义 + 可选依赖组（sqlite / dev / real / homework）
 ├── uv.lock                       可复现依赖锁文件（uv sync 自动生成）
 ├── .python-version               固定 Python 3.11
 ├── .venv/                        项目独立虚拟环境（不入库）
 ├── .env.example                  配置模板（只放变量名，不含密钥）
 ├── .gitignore                    .env / .env.* 均被忽略
-├── homework/                     作业版原件（教学对照，已从作业目录移入）
-│   ├── p5_hitl.py                四个 TODO 已补全，InMemorySaver 版，带逐行注释
-│   └── common.py                 get_llm 依赖副本
+├── homework/                     最小参考实现（与工程版对照）
+│   ├── p5_hitl.py                InMemorySaver 版，带逐行注释
+│   └── common.py                 参考实现依赖副本
 ├── src/hitl_approval/
 │   ├── models.py                 State、ApprovalRequest、ReviewDecision（pydantic 校验）
 │   ├── tools.py                  @tool 工具说明书 + 幂等发件箱 + 可替换发送通道
@@ -82,14 +82,14 @@ hitl-approval-agent/
 │   └── cli.py                    演示入口（默认 ScriptedLLM，--llm real 切真模型）
 ├── tests/
 │   ├── test_graph.py             15 个 pytest 用例（全部离线、0 费用）
-│   ├── 测试代码精讲.md            测试代码逐行精讲 + 黄金评测集实战工坊
-│   ├── 对话串讲与求职准备.md      以代码为主线的全流程串讲 + GitHub/求职建议
-│   └── 面试案例STAR与追问.md      8 个 STAR 故事 + 代码锚点 + 高频追问（面试当天速览）
+│   ├── 测试代码精讲.md            测试代码逐行解析与评测集说明
+│   ├── 对话串讲与求职准备.md      项目全流程技术串讲
+│   └── 面试案例STAR与追问.md      工程案例复盘 + 代码锚点 + 技术追问
 ├── evals/
 │   ├── golden.jsonl              黄金评测集 16 条样本（GS-001~016）
 │   ├── eval_runner.py            跑分器：--dump / 门禁 / --board 三种模式，复用同一套判分
 │   ├── langfuse_experiment.py    Langfuse 云端实验：--dry-run / --seed / 真实 experiment
-│   └── agent-study-interview-handbook/  评测方法学习笔记
+│   └── agent-study-interview-handbook/  评测方法参考资料
 └── .github/workflows/ci.yml      pytest + golden gate 双层 CI
 ```
 
@@ -122,7 +122,7 @@ uv sync --all-extras --python 3.11
 ```
 
 `--all-extras` 会装齐：`sqlite`（跨进程持久化）、`dev`（pytest）、
-`real`（真模型需要的 `langchain-openai`）、`homework`（作业版同样需要它），
+real（线上模型需要的 langchain-openai）、homework（参考实现所需），
 以及核心的 `langchain-core` / `langgraph` / `pydantic`。
 
 之后所有命令都用项目自己的环境（`uv run` 自动复用 `.venv`）：
@@ -164,14 +164,13 @@ uv run python evals/langfuse_experiment.py             # 真跑 experiment，生
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-### 用真实模型学习（会产生少量 API 费用）
+### 接入真实模型（可选，会产生 API 费用）
 
-假模型是按脚本背台词的演员，真模型会自己决定「要不要调工具、参数填什么、被拒绝后怎么改」——
-这正是 HITL 最值得观察的地方。接入方式照抄 `day02-03_langgraph\common.py`：
-`ChatOpenAI` + `base_url="https://api.siliconflow.cn/v1"`，**密钥只从环境变量读，不写进代码**。
+离线模型按预设脚本响应，线上模型会自行决定是否调用工具、如何填写参数、被拒绝后如何调整——
+这是观察 HITL 行为的关键途径。接入方式为 `ChatOpenAI` + `base_url="https://api.siliconflow.cn/v1"`，
+**密钥只从环境变量读取，不写入代码**。
 
-本机已在 Windows 用户级环境变量配置好 `SILICONFLOW_API_KEY`，所以**不用填任何东西**，
-重开一个终端让环境变量生效即可：
+运行前需配置 `SILICONFLOW_API_KEY`（环境变量或项目根目录 `.env`，参见 `.env.example`）：
 
 ```bash
 # 最推荐：自己控制每一轮审批，看得最清楚
@@ -201,10 +200,10 @@ uv run python -m hitl_approval.cli --llm real --model Qwen/Qwen3-8B \
 真模型下建议配 `--interactive` 和 `--max-rounds 3`：前者让你亲手决定 approve / edit / reject，
 后者防止模型被连续拒绝后无限重试。若一次审批门都没进，CLI 会提示你把请求写得更明确。
 
-三个已知坑（第 ③ 条是**接真模型才暴露的真实 bug**，已修复并有回归测试）：
-① 硅基流动是 **OpenAI 兼容接口**，标准的 `bind_tools` 没问题；但自己加
-`with_structured_output` 时，默认 `json_schema` 模式在该平台会报 400，
-要显式写 `method="function_calling"`（同目录 `p3_supervisor.py` 踩过）；
+三个已处理的技术问题（第 ③ 条是**接入线上模型后才暴露的缺陷**，已修复并有回归测试）：
+① 该平台是 **OpenAI 兼容接口**，标准 `bind_tools` 可用；但使用
+`with_structured_output` 时，默认 `json_schema` 模式会返回 400，
+需显式指定 `method="function_calling"`；
 ② 型号名必须和控制台一致，报「模型不存在」时先查可用模型列表再换 `--model`；
 ③ **真模型的 `tool_call_id` 是 32 位小写十六进制串**（实测 `01a1c4b7…`），
 而 LangGraph 1.2.x 会把「所有 key 都匹配 `[0-9a-f]{32}`」的 `Command(resume=<dict>)`
@@ -214,18 +213,18 @@ uv run python -m hitl_approval.cli --llm real --model Qwen/Qwen3-8B \
 离线复现。假模型的 `call_1` 不是 hex，所以只有接真模型才测得出来——
 这正是一键切真模型开关的价值：**离线测试永远发现不了这类真实数据格式问题**。
 
-### 作业版（homework）怎么跑
+### 参考实现（homework）运行方式
 
-作业版是教学最小实现（`InMemorySaver`、逐个 tool_call 中断），用来和工程版对照阅读。
-它调用真实模型，**会产生少量 API 费用**：
+`homework/` 是最小实现（`InMemorySaver`、逐个 tool_call 中断），便于与工程版对照阅读。
+它调用线上模型，**会产生 API 费用**：
 
 ```bash
 set SILICONFLOW_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY=sk-xxx
 .venv\Scripts\python.exe homework\p5_hitl.py
 ```
 
-不想花钱时，可以像 `tests/test_graph.py` 那样把 `p5_hitl.llm` 替换成假模型，
-再调用 `graph.invoke(...)` / `Command(resume=...)`，全程不需要任何 key。
+也可以像 `tests/test_graph.py` 那样注入离线模型，
+再调用 `graph.invoke(...)` / `Command(resume=...)`，无需任何密钥。
 
 ---
 
@@ -261,8 +260,8 @@ CLI 三条路径实测：
 | edit | 1 | 2 | 改发 `bob@example.com`，主题变为「【审批修订】…」 |
 | reject | 1 | 4 | 第 1 轮拒绝（0 封）→ agent 换收件人重提 → 第 2 轮批准后只发 1 封到 `bob@example.com` |
 
-作业版 `p5_hitl.py` 也用注入假模型离线验证过：首次 invoke 出现 `__interrupt__`、批准后
-ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批准成功。
+参考实现 `homework/p5_hitl.py` 也通过注入离线模型验证：首次 invoke 出现 `__interrupt__`、
+批准后 ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批准成功。
 
 真模型实测（2026-11-10，硅基流动 `deepseek-ai/DeepSeek-V3`，产生少量 API 费用）：
 
@@ -281,18 +280,18 @@ ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批�
 | 仓库 | Star | 最近推送 | 本项目的借鉴点 |
 |---|---|---|---|
 | langchain-ai/langgraph | 44,726 | 2026-11-10 | `interrupt` / `Command` / `SqliteSaver` 官方规范、幂等与多中断规则 |
-| NirDiamant/GenAI_Agents | 24,900 | 2026-11-02 | 课程指定的同模式 notebook 参照 |
+| NirDiamant/GenAI_Agents | 24,900 | 2026-11-02 | 同模式 notebook 参照 |
 | humanlayer/humanlayer | 12,845 | 2026-11-05 | 审批门、异步审核、全链路审计的产品形态 |
-| JoshuaC215/agent-service-toolkit | 4,570 | 2026-11-07 | D12 的 FastAPI + SSE + feedback 生产化骨架 |
+| JoshuaC215/agent-service-toolkit | 4,570 | 2026-11-07 | FastAPI + SSE + feedback 生产化骨架 |
 | langchain-ai/langchain-skills | 1,328 | 2026-11-10 | 官方 HITL skill 的幂等/恢复要点 |
-| langchain-ai/deep_research_from_scratch | 809 | 2026-08-11 | 学习手册里的 PR 目标，更新偏慢，仅作对照 |
+| langchain-ai/deep_research_from_scratch | 809 | 2026-08-11 | 社区参考项目，更新较慢，仅作对照 |
 
 官方文档：[Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)、
 [Review tool calls](https://github.langchain.ac.cn/langgraph/how-tos/human_in_the_loop/add-human-in-the-loop/)。
 
 ---
 
-## 7. 简历里可以怎么写（英文 bullet 示例）
+## 7. 工程能力摘要（Key Engineering Highlights）
 
 - Built a **LangGraph human-in-the-loop approval gateway** for sensitive tool calls, supporting
   `approve / edit / reject` with typed `pydantic` decision contracts.
@@ -317,20 +316,20 @@ ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批�
 
 ---
 
-## 7.5 面试重点：评测体系与 Langfuse 证据链（2026-12-01 增强）
+## 7.5 评测体系与 Langfuse 证据链（2026-12-01 增强）
 
-这一节回答面试官最可能追问的三个问题：**"你怎么证明 Agent 可靠？" "改完怎么防回归？" "凭什么说你测过，不是嘴上说的？"**
+本节说明三个核心问题：**如何验证 Agent 可靠性？如何防止改动引入回归？如何让测试结果可被第三方核验？**
 
 ### 7.5.1 三套验证手段的分工（先讲清"为什么两者都要"）
 
-初学者常问："已经有 pytest 了，为什么还要在 Langfuse 上跑一遍？"——这不是重复劳动，两者职责不同：
+常见疑问："已有 pytest，为何还要在 Langfuse 上再跑一遍？"——两者职责不同：
 
 | 维度 | pytest（本地门禁） | golden set（行为基线） | Langfuse（云端证据） |
 |---|---|---|---|
 | 回答什么问题 | 某个函数/分支对不对 | 一整条 case 的输入输出对不对 | 这次结果能不能被别人验证、能不能跨版本比较 |
 | 判据粒度 | 单断言（一个 assert） | 逐字段（14 个 observed 字段） | 复用同一套 `grade()`，不改判据 |
 | 留下什么 | 终端输出，关窗即失 | 本地 `report.json` | 不可篡改的 Run URL + 时间戳 + commit 绑定 |
-| 谁来看 | 开发者自己 | 开发者自己 | 面试官 / 团队 / CI，点链接即可 |
+| 谁来看 | 开发者自己 | 开发者自己 | 评审方 / 团队 / CI，点链接即可 |
 
 **关键认知**：Langfuse 不会自动发现安全漏洞——你写什么 evaluator 它就跑什么 evaluator。
 它的价值不在"帮你测出更多 bug"，而在把测试**发布成可验证、可对比、可下钻的证据**：
@@ -388,7 +387,7 @@ result = dataset.run_experiment(
   `rate` 取"算术平均"（0~1，看趋势用）。只用一个的缺陷：单看 `passed`，0.875 和 0.99 都是 0，看不见进步。
 - `metadata` 三项绑定让结果**可复现**：哪版代码（`application_version`）、哪份题（`cases_sha256`）、哪套判据（`evaluator_version`）。
 
-**Run URL 的四段结构**（面试时指着链接讲）：
+**Run URL 的四段结构**：
 
 ```
 https://cloud.langfuse.com / project/cmx4fxowp... / datasets/cmx4gsvyb... / runs/fad9ff0b-...
@@ -409,15 +408,17 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 "可验证 + 可对比 + 字段下钻"，完整的可观测性需要接真模型单独跑一次 observe run——
 但真模型不稳定，不拿它的随机输出做断言。这是**用"可复现、0 费用"换"trace 丰富度"的明确取舍**。
 
-### 7.5.5 面试标准说法（可直接背诵，60 秒）
+### 7.5.5 一句话总结
 
-> "本地我用 pytest 做函数级门禁、16 条 golden case 做行为基线，覆盖 approve/edit/reject、幂等、
-> 动态风险、审批权限和超时降级。我主动做对抗性探测补了 6 条新 case，把以前测不到的盲区变成可回归的断言。
-> 然后把同一套 case 通过 `run_experiment` 发布到 Langfuse，绑定 commit SHA、题库 SHA256 和判据版本，
-> 生成可点击的 Run URL。面试官点开就能看到哪次运行、哪版代码、每条 case 的双分数，
-> 分数掉了能下钻到字段级 `want/got` 定位回归。pytest 给我结论，Langfuse 给结论配上可验证的证据。"
+本地以 pytest 做函数级门禁、16 条 golden case 做行为基线，覆盖 approve/edit/reject、幂等、
+动态风险、审批权限与超时降级；通过对抗性探测新增 6 条 case，将此前不可观测的失败模式
+固化为回归断言。同一套 case 经 `run_experiment` 发布到 Langfuse，绑定 commit SHA、
+题库 SHA256 与判据版本，生成第三方可核验的 Run URL：可查看运行对应的代码版本、
+逐条双分数，并在分数下降时下钻到字段级 `want/got` 定位回归。
 
-更完整的 8 个 STAR 故事、逐行代码锚点和高频追问回答见 `tests/面试案例STAR与追问.md`。
+**pytest 提供结论，Langfuse 提供结论的可验证证据。**
+
+更多工程案例、代码锚点与技术追问见仓库 `tests/` 目录下的案例文档。
 
 ---
 
@@ -432,10 +433,10 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
   （D12 的 `agent-service-toolkit` 骨架），把审批单按 `risk` 路由给不同负责人，
   并从登录态注入 `reviewer_role`（当前是调用方自称，见下方安全限制）。
 - 目前只有一个敏感工具；`assess_risk()` 已按工具名分派，新增工具只需加基线规则。
-- **安全边界（有意保留，面试时主动说明）**：`reviewer_role` 由调用方传入，没有认证来源校验，
+- **安全边界（当前范围内有意保留）**：`reviewer_role` 由调用方传入，没有认证来源校验，
   调用方自称 `admin` 即可批高风险；敏感词匹配未做归一化（`请付 款`、拼音、`PAYMENT` 可绕过）；
   audit 文件与 outbox 事务非原子，存在双写不一致窗口。这些是当前范围外、
-  但已识别并有清晰优先级的限制——刻意不"假装全修好"。
+  但已识别并排定优先级的限制。
 - `--llm real` 的输出不可复现且会产生费用：**回归测试始终用 `ScriptedLLM`**，
   真模型只用来观察行为，不拿它的随机输出当断言依据（这是 Agent 测试的常识）。
 
@@ -450,7 +451,7 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 | Python | 3.11.16 |
 | langgraph | 1.2.20 |
 | langchain-core | 1.7.7 |
-| langchain-openai | 1.7.4（作业版 `common.py` 用） |
+| langchain-openai | 1.7.4（参考实现 common.py 用） |
 | langgraph-checkpoint-sqlite | 3.1.3 |
 | pydantic | 2.14.3 |
 | pytest | 9.2.0 |
@@ -467,7 +468,7 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 - CLI `approve / edit / reject` 三条路径与迁移前一致（发件箱 1 / 1 / 1，审计 2 / 2 / 4）。
 - **跨进程持久化**：进程 1 在 `approval_gate` 暂停后退出；进程 2 用同一 `thread_id`
   从 `checkpoints.sqlite` 恢复并批准，流程正常结束，落盘 outbox 仅 1 条记录。
-- 作业版 `homework/p5_hitl.py` 用假模型验证：暂停 → 批准回填 → 拒绝重提 → 再批准成功，
+- 参考实现 `homework/p5_hitl.py` 用离线模型验证：暂停 → 批准回填 → 拒绝重提 → 再批准成功，
   `from common import get_llm` 在新位置可正常导入。
 
 **修过的一个真实兼容性 bug**：`langgraph-checkpoint-sqlite 3.1.x` 的
