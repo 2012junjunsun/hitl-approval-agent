@@ -41,7 +41,7 @@
 
 ---
 
-## 2. 关键设计（面试能讲的六点）
+## 2. 关键设计（面试能讲的六点 + §7.5 的三项增强机制）
 
 | # | 设计 | 为什么 |
 |---|---|---|
@@ -81,12 +81,15 @@ hitl-approval-agent/
 │   ├── llm.py                    真模型工厂（硅基流动 OpenAI 兼容接口 + .env 读取）
 │   └── cli.py                    演示入口（默认 ScriptedLLM，--llm real 切真模型）
 ├── tests/
-│   ├── test_graph.py             11 个 pytest 用例（全部离线、0 费用）
+│   ├── test_graph.py             15 个 pytest 用例（全部离线、0 费用）
 │   ├── 测试代码精讲.md            测试代码逐行精讲 + 黄金评测集实战工坊
-│   └── 对话串讲与求职准备.md      以代码为主线的全流程串讲 + GitHub/求职建议
+│   ├── 对话串讲与求职准备.md      以代码为主线的全流程串讲 + GitHub/求职建议
+│   └── 面试案例STAR与追问.md      8 个 STAR 故事 + 代码锚点 + 高频追问（面试当天速览）
 ├── evals/
-│   ├── golden.jsonl              黄金评测集 10 条样本（GS-001~010）
-│   └── eval_runner.py            跑分器：--dump / 门禁 / --board 三种模式
+│   ├── golden.jsonl              黄金评测集 16 条样本（GS-001~016）
+│   ├── eval_runner.py            跑分器：--dump / 门禁 / --board 三种模式，复用同一套判分
+│   ├── langfuse_experiment.py    Langfuse 云端实验：--dry-run / --seed / 真实 experiment
+│   └── agent-study-interview-handbook/  评测方法学习笔记
 └── .github/workflows/ci.yml      pytest + golden gate 双层 CI
 ```
 
@@ -138,12 +141,20 @@ uv run python -m hitl_approval.cli --persist sqlite     # 持久化到 checkpoin
 uv run pytest -q
 ```
 
-黄金评测集（10 条样本，0 API 费用；先 `--dump` 看 observed，再门禁判分）：
+黄金评测集（16 条样本，0 API 费用；先 `--dump` 看 observed，再门禁判分）：
 
 ```bash
 uv run python evals/eval_runner.py --dump   # 只看实际行为，供人工标注
 uv run python evals/eval_runner.py          # 判分 + 门禁：pass rate < 90% 退出码 1
 uv run python evals/eval_runner.py --board  # 只出报告、不阻断（退出码恒 0）
+```
+
+把同一套 case 发布到 Langfuse 云端，生成可点击的第三方证据（详细用法见 §7.5）：
+
+```bash
+uv run python evals/langfuse_experiment.py --dry-run   # 本地验证，不联网、不需要 key
+uv run python evals/langfuse_experiment.py --seed      # 把 16 条 case 写入云端题库（只需一次）
+uv run python evals/langfuse_experiment.py             # 真跑 experiment，生成 Run URL
 ```
 
 不想用 `uv run` 也可以直接调解释器（两者等价）：
@@ -218,10 +229,11 @@ set SILICONFLOW_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY=sk-xxx
 
 ---
 
-## 5. 实测结果（2026-11-10 首测，2026-11-23 复测；项目独立 .venv：Python 3.11.16 / langgraph 1.2.20）
+## 5. 实测结果（2026-11-10 首测，2026-11-23 复测，2026-12-01 增强复测；项目独立 .venv：Python 3.11.16 / langgraph 1.2.20）
 
 ```
-11 passed in 2.66s（pytest -q，全部 0 API 费用）
+15 passed in 2.87s（pytest -q，全部 0 API 费用）
+  ── 原有 11 个：图行为 / 配置解析 ──
   test_approve_sends_once_and_finishes
   test_reject_feeds_reason_back_and_agent_retries
   test_edit_overrides_model_arguments
@@ -233,7 +245,13 @@ set SILICONFLOW_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY=sk-xxx
   test_safe_repr_never_leaks_key                    ← 日志脱敏
   test_dotenv_only_fills_missing_variables          ← .env 不覆盖环境变量
   test_hex_tool_call_id_resume_needs_envelope        ← 真模型 hex id 静默丢失决策（回归）
+  ── 2026-12-01 新增 4 个：动态风险 / 权限 / 超时 ──
+  test_assess_risk_by_domain_and_keywords            ← 外域 high / 内域 low / 敏感词 high
+  test_permission_denied_for_high_risk               ← reviewer 越权被拒、不发信、审计留痕
+  test_admin_can_approve_high_risk                   ← admin 可批，证明权限不是一刀切
+  test_approval_timeout_auto_rejects                 ← 假时钟三段序列，0 费用验证超时降级
 ```
+
 
 CLI 三条路径实测：
 
@@ -283,19 +301,62 @@ ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批�
 - Designed a **single-interrupt batched approval gate** to avoid index-based resume mismatches,
   and fed rejection reasons back as `ToolMessage` so the agent can revise and re-request.
 - Added **JSONL audit trails**, round limits with graceful give-up, and pluggable durable
-  checkpointers; shipped **11 offline tests** (0 API cost) covering all decision branches.
+  checkpointers; shipped **15 offline tests** (0 API cost) covering all decision branches.
 - Kept the LLM behind **dependency injection** with a `--llm real` switch (SiliconFlow
   OpenAI-compatible endpoint, API key read from environment only), so the same graph runs
   offline **and** against a live model without changing any business logic.
 - Diagnosed a **silent resume failure** on a live model: 32-hex `tool_call_id`s were
   misread by LangGraph as interrupt-id resume maps; fixed with an explicit decision
   envelope and locked it down with an offline regression test.
+- Hardened the approval gate with **dynamic risk scoring** (domain + sensitive keywords),
+  **role-based approval permissions** (fail-safe denial) and **approval timeout degradation**,
+  each backed by a dedicated offline test and golden case.
+- Built a **16-case golden regression suite** and published it to **Langfuse** as a
+  dataset-backed experiment, binding each run to `application_version` (git SHA),
+  `cases_sha256` and `evaluator_version` for reproducible, third-party-verifiable evidence.
 
 ---
 
-## 7.5 增强：动态风险分级 / 审批权限 / 超时降级（2026-12-01）
+## 7.5 面试重点：评测体系与 Langfuse 证据链（2026-12-01 增强）
 
-在原有 HITL 闭环上补齐三项生产级机制，全部离线可测、0 API 费用：
+这一节回答面试官最可能追问的三个问题：**"你怎么证明 Agent 可靠？" "改完怎么防回归？" "凭什么说你测过，不是嘴上说的？"**
+
+### 7.5.1 三套验证手段的分工（先讲清"为什么两者都要"）
+
+初学者常问："已经有 pytest 了，为什么还要在 Langfuse 上跑一遍？"——这不是重复劳动，两者职责不同：
+
+| 维度 | pytest（本地门禁） | golden set（行为基线） | Langfuse（云端证据） |
+|---|---|---|---|
+| 回答什么问题 | 某个函数/分支对不对 | 一整条 case 的输入输出对不对 | 这次结果能不能被别人验证、能不能跨版本比较 |
+| 判据粒度 | 单断言（一个 assert） | 逐字段（14 个 observed 字段） | 复用同一套 `grade()`，不改判据 |
+| 留下什么 | 终端输出，关窗即失 | 本地 `report.json` | 不可篡改的 Run URL + 时间戳 + commit 绑定 |
+| 谁来看 | 开发者自己 | 开发者自己 | 面试官 / 团队 / CI，点链接即可 |
+
+**关键认知**：Langfuse 不会自动发现安全漏洞——你写什么 evaluator 它就跑什么 evaluator。
+它的价值不在"帮你测出更多 bug"，而在把测试**发布成可验证、可对比、可下钻的证据**：
+- **pytest 决定"对不对"**；**Langfuse 决定"能不能被别人验证、能不能跨版本比较"**。
+- 发现漏洞靠的是主动对抗性探测 + 扩充 case，那是下一小节的内容。
+
+### 7.5.2 评测集从 10 条扩到 16 条——主动找盲区，不是等测试变红
+
+原始 10 条全绿时，我做的不是"保持全绿"，而是**反推：哪些真实故障现有 case 一条都发现不了？**
+据此新增 6 条，每条对应一个此前未被覆盖的失败模式：
+
+| case | 类别 | 补的盲区 | 如果代码退化成这样，旧 10 条能发现吗 |
+|---|---|---|---|
+| GS-011 | `partial_approval` | 批量审批中"批准一封、拒绝一封" | ❌ 旧 GS-006 只测两封全批准，按索引匹配也能过 |
+| GS-012 | `edit_invalid_args` | 人工改参后缺 `body` 的中间态 | ❌ 旧 GS-008 测的是模型原始参数缺字段，不是人工改的 |
+| GS-013 | `audit_reviewer` | 审批人身份是否进审计日志 | ❌ 原 observed 根本没有 reviewer 字段 |
+| GS-014 | `reject_reason_feedback` | 拒绝理由是否回灌到 `ToolMessage` | ❌ 旧 case 只断言消息 id，不断言内容 |
+| GS-015 | `dynamic_risk` | reviewer 角色越权批 high 是否被拦 | ❌ 原先无权限模型，人人可批 |
+| GS-016 | `approval_timeout` | 超时后即使人工批准是否仍拒绝 | ❌ 原先审批单无 deadline 概念 |
+
+为了让这 6 条可断言，`eval_runner.py` 的 `observed` 从 8 个字段扩到 14 个，新增
+`audit_reviewers` / `audit_outcomes` / `tool_message_contents` / `payload_risks` /
+`deadline_present` / `expired`；`grade()` 新增 `_contents_contains` 后缀（检查列表里是否有一条包含指定文本）。
+**没有这层观测能力，GS-013/014 就算写了也判不了分**——这是"先让程序可观测，再谈评测"的顺序。
+
+### 7.5.3 三项生产级机制（这次扩充同时修的代码缺口）
 
 | 机制 | 实现 | 验证 |
 |---|---|---|
@@ -304,15 +365,59 @@ ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批�
 | 审批超时 | `build_graph(approval_timeout_seconds=...)` 在审批单写 deadline；恢复时超时则一律自动拒绝（即使人工批准），审计 `expired_rejected` | `test_approval_timeout_auto_rejects`（假时钟，不 sleep）；GS-016 |
 | 审批人审计 | `ReviewDecision.reviewer` + `reviewer_role` 进审计日志 | GS-013；observed 新增 `audit_reviewers` |
 
-评测集从 10 条扩到 16 条，新增场景：部分批准、edit 参数非法、审批人审计、拒绝理由回灌、动态风险权限、审批超时。
-`eval_runner.py` 的 `observed` 新增 `audit_reviewers` / `audit_outcomes` / `tool_message_contents` /
-`payload_risks` / `deadline_present` / `expired`，`grade()` 新增 `_contents_contains` 判定后缀。
-
 **发现的一个真实陷阱**：LangGraph 恢复时 `approval_gate` 会从节点开头重跑，假时钟的取值次数比直觉多一次；
-测试用三段时钟序列（base, base, late）固化这一行为，避免未来误改为“两段序列”导致超时测试假阴性。
+测试用三段时钟序列（base, base, late）固化这一行为，避免未来误改为"两段序列"导致超时测试假阴性。
 
-**Langfuse 云端证据（16 条样本，两项分数均 1.000）**：
+### 7.5.4 Langfuse 接入——把测试变成第三方证据
+
+`evals/langfuse_experiment.py` 走 **dataset-backed experiment**，而不是本地 `data=` 列表模式：
+后者只返回 run ID、没有可点击 URL，证据链会断。核心三段：
+
+```python
+dataset = langfuse.get_dataset(DATASET_NAME)   # 从云端取题库，每条 item 带 dataset_id
+result = dataset.run_experiment(
+    name="HITL golden regression",
+    task=task,                                  # 传函数本身，不带括号
+    evaluators=[evaluator_passed, evaluator_rate],
+    metadata=experiment_metadata(),             # commit SHA + 题库 SHA256 + 判据版本
+)
+```
+
+- `task` 内部调用 `eval_runner.run_case()`，**业务源码一行没改**——复用同一套判据。
+- 两个 evaluator 共用 `grade()`，只是聚合方式不同：`passed` 取"逻辑与"（全过才 1，门禁用），
+  `rate` 取"算术平均"（0~1，看趋势用）。只用一个的缺陷：单看 `passed`，0.875 和 0.99 都是 0，看不见进步。
+- `metadata` 三项绑定让结果**可复现**：哪版代码（`application_version`）、哪份题（`cases_sha256`）、哪套判据（`evaluator_version`）。
+
+**Run URL 的四段结构**（面试时指着链接讲）：
+
+```
+https://cloud.langfuse.com / project/cmx4fxowp... / datasets/cmx4gsvyb... / runs/fad9ff0b-...
+   ① 云端主机            ② 项目 ID            ③ 题库 ID            ④ Run ID (UUID)
+```
+
+**看懂网页上的三类信息**：
+1. **Experiment 汇总页**：16 行 case × 2 列分数，顶部挂着 metadata——回答"哪版代码、哪份题、哪套判据"。
+2. **单条样本详情**：点开 GS-011 能看到 input / expected_output / observed 的全部 14 个字段。
+3. **字段级判定**：再点开看到 `grade()` 的逐项结果——`field` / `want` / `got` / `ok`。分数掉下来时，
+   这里直接标出 `want=1 got=2`，把结论还原成证据。
+
+**当前证据（16 条样本，两项分数均 1.000）**：
 https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb017xad0k02rrdr0o/runs/fad9ff0b-504a-4c3f-bab4-e5593de8d20c
+
+**一个诚实的限制**：当前跑的是假模型，trace 里记录的是 task/evaluator 的执行和字段判定，
+没有真实 LLM 的思考过程、token 和延迟。所以 Langfuse 的"录像"价值目前只兑现了
+"可验证 + 可对比 + 字段下钻"，完整的可观测性需要接真模型单独跑一次 observe run——
+但真模型不稳定，不拿它的随机输出做断言。这是**用"可复现、0 费用"换"trace 丰富度"的明确取舍**。
+
+### 7.5.5 面试标准说法（可直接背诵，60 秒）
+
+> "本地我用 pytest 做函数级门禁、16 条 golden case 做行为基线，覆盖 approve/edit/reject、幂等、
+> 动态风险、审批权限和超时降级。我主动做对抗性探测补了 6 条新 case，把以前测不到的盲区变成可回归的断言。
+> 然后把同一套 case 通过 `run_experiment` 发布到 Langfuse，绑定 commit SHA、题库 SHA256 和判据版本，
+> 生成可点击的 Run URL。面试官点开就能看到哪次运行、哪版代码、每条 case 的双分数，
+> 分数掉了能下钻到字段级 `want/got` 定位回归。pytest 给我结论，Langfuse 给结论配上可验证的证据。"
+
+更完整的 8 个 STAR 故事、逐行代码锚点和高频追问回答见 `tests/面试案例STAR与追问.md`。
 
 ---
 
@@ -323,15 +428,20 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 - CLI 里 `IdempotentOutbox()` 默认用 `:memory:`，幂等只在单进程内有效；跨进程恢复
   需要传入落盘的 `IdempotentOutbox("outbox.sqlite")`（第 9 节验证用的就是这种）。
 - `ConsoleTransport` 只打印不真发邮件；换 SMTP / 邮件 SaaS 只需实现 `EmailTransport.send`。
-- 审批人是 CLI 输入；下一步可接 FastAPI + SSE（D12 的 `agent-service-toolkit` 骨架），
-  并按 `risk` 分级把审批单路由给不同负责人。
-- 目前只有一个敏感工具；`RISK_BY_TOOL` 已预留多工具扩展位。
+- 审批人是 CLI 输入、`reviewer_role` 随决策传入；下一步可接 FastAPI + SSE
+  （D12 的 `agent-service-toolkit` 骨架），把审批单按 `risk` 路由给不同负责人，
+  并从登录态注入 `reviewer_role`（当前是调用方自称，见下方安全限制）。
+- 目前只有一个敏感工具；`assess_risk()` 已按工具名分派，新增工具只需加基线规则。
+- **安全边界（有意保留，面试时主动说明）**：`reviewer_role` 由调用方传入，没有认证来源校验，
+  调用方自称 `admin` 即可批高风险；敏感词匹配未做归一化（`请付 款`、拼音、`PAYMENT` 可绕过）；
+  audit 文件与 outbox 事务非原子，存在双写不一致窗口。这些是当前范围外、
+  但已识别并有清晰优先级的限制——刻意不"假装全修好"。
 - `--llm real` 的输出不可复现且会产生费用：**回归测试始终用 `ScriptedLLM`**，
   真模型只用来观察行为，不拿它的随机输出当断言依据（这是 Agent 测试的常识）。
 
 ---
 
-## 9. 运行环境与验证记录（2026-11-10）
+## 9. 运行环境与验证记录（2026-11-10 首测，2026-12-01 增强复测）
 
 项目已用 `uv sync --all-extras --python 3.11` 建好独立 `.venv` 并生成 `uv.lock`：
 
@@ -347,8 +457,13 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 
 安装后复测（全部在独立 `.venv` 内，0 API 费用）：
 
-- `pytest -q` → **11 passed**（2026-11-23 复测 11 passed in 2.66s）；全部 `.py` 编译通过。
-- `evals/eval_runner.py` → **10/10 PASS，pass rate 100%，门禁退出码 0**；看板模式退出码 0。
+- `pytest -q` → **15 passed in 2.87s**（2026-12-01 增强复测，含新增 4 个机制用例）；全部 `.py` 编译通过。
+- `evals/eval_runner.py` → **16/16 PASS，pass rate 100%，门禁退出码 0**；看板模式退出码 0。
+- `evals/langfuse_experiment.py --dry-run` → **16/16 passed，平均字段通过率 100.00%**，
+  metadata 绑定 `application_version=c251337…`、`cases_sha256=88e59932…`、
+  `evaluator_version=hitl-golden-checks-v1`。
+- **Langfuse Cloud 真实 experiment**：16 items，`hitl_checks_passed=1.000`、`hitl_checks_rate=1.000`，
+  Run URL 见 §7.5.4；该链接已做 HTTP 200 可达性验证。
 - CLI `approve / edit / reject` 三条路径与迁移前一致（发件箱 1 / 1 / 1，审计 2 / 2 / 4）。
 - **跨进程持久化**：进程 1 在 `approval_gate` 暂停后退出；进程 2 用同一 `thread_id`
   从 `checkpoints.sqlite` 恢复并批准，流程正常结束，落盘 outbox 仅 1 条记录。
