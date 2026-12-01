@@ -234,9 +234,6 @@ dependencies = [
 dev = [
     { name = "pytest" },
 ]
-homework = [
-    { name = "langchain-openai" },
-]
 real = [
     { name = "langchain-openai" },
 ]
@@ -247,14 +244,13 @@ sqlite = [
 [package.metadata]
 requires-dist = [
     { name = "langchain-core", specifier = ">=1.7.1" },
-    { name = "langchain-openai", marker = "extra == 'homework'", specifier = ">=1.0" },
     { name = "langchain-openai", marker = "extra == 'real'", specifier = ">=1.0" },
     { name = "langgraph", specifier = ">=1.2.18" },
     { name = "langgraph-checkpoint-sqlite", marker = "extra == 'sqlite'", specifier = ">=3.0.0" },
     { name = "pydantic", specifier = ">=2.14" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
 ]
-provides-extras = ["sqlite", "dev", "real", "homework"]
+provides-extras = ["sqlite", "dev", "real"]
 
 [[package]]
 name = "httpcore"

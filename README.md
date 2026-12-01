@@ -64,15 +64,12 @@ OpenAI 兼容的线上模型，**业务代码无需改动**（见「接入真实
 ```
 hitl-approval-agent/
 ├── README.md                     本文件
-├── pyproject.toml                包定义 + 可选依赖组（sqlite / dev / real / homework）
+├── pyproject.toml                包定义 + 可选依赖组（sqlite / dev / real / eval）
 ├── uv.lock                       可复现依赖锁文件（uv sync 自动生成）
 ├── .python-version               固定 Python 3.11
 ├── .venv/                        项目独立虚拟环境（不入库）
 ├── .env.example                  配置模板（只放变量名，不含密钥）
 ├── .gitignore                    .env / .env.* 均被忽略
-├── homework/                     最小参考实现（与工程版对照）
-│   ├── p5_hitl.py                InMemorySaver 版，带逐行注释
-│   └── common.py                 参考实现依赖副本
 ├── src/hitl_approval/
 │   ├── models.py                 State、ApprovalRequest、ReviewDecision（pydantic 校验）
 │   ├── tools.py                  @tool 工具说明书 + 幂等发件箱 + 可替换发送通道
@@ -122,7 +119,7 @@ uv sync --all-extras --python 3.11
 ```
 
 `--all-extras` 会装齐：`sqlite`（跨进程持久化）、`dev`（pytest）、
-real（线上模型需要的 langchain-openai）、homework（参考实现所需），
+`real`（线上模型需要的 langchain-openai）、`eval`（Langfuse 实验），
 以及核心的 `langchain-core` / `langgraph` / `pydantic`。
 
 之后所有命令都用项目自己的环境（`uv run` 自动复用 `.venv`）：
@@ -213,19 +210,6 @@ uv run python -m hitl_approval.cli --llm real --model Qwen/Qwen3-8B \
 离线复现。假模型的 `call_1` 不是 hex，所以只有接真模型才测得出来——
 这正是一键切真模型开关的价值：**离线测试永远发现不了这类真实数据格式问题**。
 
-### 参考实现（homework）运行方式
-
-`homework/` 是最小实现（`InMemorySaver`、逐个 tool_call 中断），便于与工程版对照阅读。
-它调用线上模型，**会产生 API 费用**：
-
-```bash
-set SILICONFLOW_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY=sk-xxx
-.venv\Scripts\python.exe homework\p5_hitl.py
-```
-
-也可以像 `tests/test_graph.py` 那样注入离线模型，
-再调用 `graph.invoke(...)` / `Command(resume=...)`，无需任何密钥。
-
 ---
 
 ## 5. 实测结果（2026-11-10 首测，2026-11-23 复测，2026-12-01 增强复测；项目独立 .venv：Python 3.11.16 / langgraph 1.2.20）
@@ -259,9 +243,6 @@ CLI 三条路径实测：
 | approve | 1 | 2 | 发给 `alice@example.com` |
 | edit | 1 | 2 | 改发 `bob@example.com`，主题变为「【审批修订】…」 |
 | reject | 1 | 4 | 第 1 轮拒绝（0 封）→ agent 换收件人重提 → 第 2 轮批准后只发 1 封到 `bob@example.com` |
-
-参考实现 `homework/p5_hitl.py` 也通过注入离线模型验证：首次 invoke 出现 `__interrupt__`、
-批准后 ToolMessage 回填、拒绝后理由回灌并重新进入审批、第二轮批准成功。
 
 真模型实测（2026-11-10，硅基流动 `deepseek-ai/DeepSeek-V3`，产生少量 API 费用）：
 
@@ -451,7 +432,7 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 | Python | 3.11.16 |
 | langgraph | 1.2.20 |
 | langchain-core | 1.7.7 |
-| langchain-openai | 1.7.4（参考实现 common.py 用） |
+| langchain-openai | 1.7.4（`--llm real` 所需） |
 | langgraph-checkpoint-sqlite | 3.1.3 |
 | pydantic | 2.14.3 |
 | pytest | 9.2.0 |
@@ -468,9 +449,6 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 - CLI `approve / edit / reject` 三条路径与迁移前一致（发件箱 1 / 1 / 1，审计 2 / 2 / 4）。
 - **跨进程持久化**：进程 1 在 `approval_gate` 暂停后退出；进程 2 用同一 `thread_id`
   从 `checkpoints.sqlite` 恢复并批准，流程正常结束，落盘 outbox 仅 1 条记录。
-- 参考实现 `homework/p5_hitl.py` 用离线模型验证：暂停 → 批准回填 → 拒绝重提 → 再批准成功，
-  `from common import get_llm` 在新位置可正常导入。
-
 **修过的一个真实兼容性 bug**：`langgraph-checkpoint-sqlite 3.1.x` 的
 `SqliteSaver.from_conn_string()` 带 `@contextmanager`，返回 `_GeneratorContextManager`
 而非 saver 实例；直接把它传给 `compile()` 会抛
