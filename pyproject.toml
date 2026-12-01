@@ -15,6 +15,7 @@ sqlite = ["langgraph-checkpoint-sqlite>=3.0.0"]
 dev = ["pytest>=8"]
 real = ["langchain-openai>=1.0"]       # --llm real 走硅基流动 OpenAI 兼容接口
 homework = ["langchain-openai>=1.0"]   # homework/p5_hitl.py 经 common.py 所需
+eval = ["langfuse>=4.18"]              # Langfuse experiment 接入（evals/langfuse_experiment.py）
 
 [project.scripts]
 hitl-demo = "hitl_approval.cli:main"
