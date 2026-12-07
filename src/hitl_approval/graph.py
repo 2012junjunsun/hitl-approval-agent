@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,7 +31,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from .audit import JsonlAuditLog
-from .models import ApprovalRequest, ReviewDecision, State, can_approve
+from .models import ApprovalRequest, Principal, ReviewDecision, State, can_approve
 from .tools import TOOLS, IdempotentOutbox
 
 # ---- 动态风险分级（替代原来的静态字典）----
@@ -44,6 +46,23 @@ INTERNAL_DOMAINS: frozenset[str] = frozenset({"company.com", "corp.internal"})
 SENSITIVE_KEYWORDS: tuple[str, ...] = ("付款", "转账", "金额", "合同", "invoice", "payment", "wire")
 
 
+def normalize_text(text: str) -> str:
+    """敏感词匹配前的文本归一化（P2-④）。
+
+    处理三类常见绕过：
+      1) 全角/半角、兼容字符（如 ＰＡＹＭＥＮＴ → PAYMENT）：NFKC 归一化；
+      2) 大小写：统一小写；
+      3) 插入空格/标点（如"请付 款"、"转-账"）：删除空白与常见分隔符。
+    注意：这是"尽力而为"的启发式，不保证拦住所有变体（拼音、同音字需额外词库）。
+    """
+    text = unicodedata.normalize("NFKC", text).lower()
+    return re.sub(r"[\s\u200b\-_.,'\"·、，。]", "", text)
+
+
+# 归一化后的关键词集合（同样归一化，保证两边可比）
+_NORMALIZED_KEYWORDS = tuple(normalize_text(k) for k in SENSITIVE_KEYWORDS)
+
+
 def assess_risk(tool_name: str, args: dict) -> str:
     """按工具名 + 参数动态计算风险等级；纯函数、可离线单测。"""
     if tool_name not in TOOL_RISK_BASE:
@@ -53,7 +72,8 @@ def assess_risk(tool_name: str, args: dict) -> str:
         to = str(args.get("to", ""))
         domain = to.rsplit("@", 1)[-1].lower() if "@" in to else ""
         body = str(args.get("body", "")) + " " + str(args.get("subject", ""))
-        if domain not in INTERNAL_DOMAINS or any(k in body for k in SENSITIVE_KEYWORDS):
+        normalized = normalize_text(body)
+        if domain not in INTERNAL_DOMAINS or any(k in normalized for k in _NORMALIZED_KEYWORDS):
             return "high"
         return "low"
     return base
@@ -145,12 +165,21 @@ def build_graph(
     approval_timeout_seconds: float | None = None,
     enforce_permissions: bool = True,
     now_fn: Any = None,
+    principal_provider: Any = None,
+    rate_limiter: Any = None,
+    token_budget: Any = None,
+    cost_tracker: Any = None,
 ):
     """组装并编译图。llm / outbox / audit 全部依赖注入，测试可换假实现（0 API 费用）。
 
     approval_timeout_seconds: 审批超时秒数；None=不启用（默认兼容旧行为）。
     enforce_permissions: 是否校验审批人角色权限；默认 True。
     now_fn: 注入时钟函数（返回 datetime），测试可用假时钟做确定性超时验证。
+    principal_provider: 可选的可信身份提供者 callable(config) -> Principal | None。
+        None（默认）= 教学/测试模式，信任 resume 决策里自报的 reviewer_role；
+        非 None = 生产模式，从登录态解析 Principal，强制覆盖自报身份（见 P0-②）。
+    rate_limiter / token_budget / cost_tracker: 可选护栏（见 guards.py），
+        默认 None 不启用，测试与教学行为不变。
     """
     outbox = outbox or IdempotentOutbox()
     audit = audit or JsonlAuditLog(Path("audit.jsonl"))
@@ -159,9 +188,20 @@ def build_graph(
     # 真模型需要 bind_tools 才能产出 tool_calls；测试用的假模型自带此能力
     model = llm.bind_tools(TOOLS) if hasattr(llm, "bind_tools") else llm
 
-    def agent_node(state: State) -> dict:
-        """把完整消息历史交给模型，让它决定"继续调工具"还是"给最终答复"。"""
-        return {"messages": [model.invoke(state["messages"])]}
+    def agent_node(state: State, config: RunnableConfig) -> dict:
+        """把完整消息历史交给模型，让它决定"继续调工具"还是"给最终答复"。
+
+        可选护栏（P2-④）：限流 → token 预算 → 调用 → 成本记账。
+        默认 None 时零开销、行为与旧版一致。
+        """
+        if rate_limiter is not None:
+            rate_limiter.check()
+        if token_budget is not None:
+            token_budget.check_and_add(state["messages"])
+        response = model.invoke(state["messages"])
+        if cost_tracker is not None:
+            cost_tracker.record(getattr(response, "usage_metadata", None), _thread_id(config))
+        return {"messages": [response]}
 
     def approval_gate(state: State, config: RunnableConfig) -> dict:
         """人工审批门：把本轮所有工具调用打包成一张审批单，然后暂停。"""
@@ -203,12 +243,27 @@ def build_graph(
         round_no = state["approval_round"] + 1
         expired = bool(deadline and now_fn() > datetime.fromisoformat(deadline))
         decisions: dict[str, dict] = {}
+        # P0-②：若注入了可信身份提供者，用它解析出的 Principal 覆盖决策里自报的
+        # reviewer / reviewer_role。调用方在 resume 里填 admin 不再有效。
+        # provider 为 None（教学/测试）时完全保持旧行为。
+        principal: Principal | None = None
+        if principal_provider is not None:
+            principal = principal_provider(config)
+            if principal is None:
+                # 有 provider 却解析不出身份 → fail-safe：一律 viewer（无批准权限）
+                principal = Principal(user_id="anonymous", role="viewer", source="unresolved")
+
         for req in requests:
             raw_decision = decisions_raw.get(req.tool_call_id) or {
                 "action": "reject",
                 "reason": "审批人未对该工具调用作出决定",
             }
             decision = ReviewDecision.model_validate(raw_decision)
+            if principal is not None:
+                decision = decision.model_copy(update={
+                    "reviewer": principal.user_id,
+                    "reviewer_role": principal.role,
+                })
             outcome = "decision_recorded"
             if expired:
                 # 超时降级：一律拒绝，绝不因"迟到的人工批准"执行副作用

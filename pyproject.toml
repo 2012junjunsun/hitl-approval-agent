@@ -15,6 +15,8 @@ sqlite = ["langgraph-checkpoint-sqlite>=3.0.0"]
 dev = ["pytest>=8"]
 real = ["langchain-openai>=1.0"]       # --llm real 走硅基流动 OpenAI 兼容接口
 eval = ["langfuse>=4.18"]              # Langfuse experiment 接入（evals/langfuse_experiment.py）
+api = ["fastapi>=0.110", "uvicorn>=0.27", "httpx>=0.27"]  # P2-③ FastAPI 审批服务 + SSE
+prod = ["aiosmtplib>=3.0"]             # P2-① 真实发送通道可选依赖（当前用标准库 smtplib，保留备用）
 
 [project.scripts]
 hitl-demo = "hitl_approval.cli:main"

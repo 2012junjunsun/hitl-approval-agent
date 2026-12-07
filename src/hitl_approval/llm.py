@@ -64,9 +64,22 @@ def load_project_dotenv(path: str | Path | None = None) -> int:
     return written
 
 
-def resolve_llm_config(model: str | None = None, temperature: float = 0.0) -> LLMConfig:
-    """纯函数：只解析配置、不联网、不构造模型对象，所以可以零成本单元测试。"""
-    api_key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
+def resolve_llm_config(
+    model: str | None = None,
+    temperature: float = 0.0,
+    secret_provider: Any = None,
+) -> LLMConfig:
+    """纯函数：只解析配置、不联网、不构造模型对象，所以可以零成本单元测试。
+
+    secret_provider（P2-⑤）：可选的外部密钥源 callable() -> str，用于对接
+    Vault / AWS Secrets Manager / Azure Key Vault 等。优先级高于环境变量，
+    便于密钥轮换（每次调用取最新值，无需重启进程）。默认 None 时行为不变。
+    """
+    api_key = ""
+    if secret_provider is not None:
+        api_key = str(secret_provider() or "").strip()
+    if not api_key:
+        api_key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
     if not api_key:
         raise ValueError(
             "未找到 SILICONFLOW_API_KEY。三种方式任选其一：\n"
