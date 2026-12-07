@@ -19,21 +19,33 @@
 
 ## 1. 业务流程
 
-```
-用户请求 ──► agent（LLM 起草 tool_calls）
-                    │
-              有 tool_calls 且未超轮数
-                    ▼
-        approval_gate ── interrupt() 暂停，审批单落到调用方
-                    │  Command(resume={'decisions': {tool_call_id: 决策}})
-        ┌───────────┴───────────┐
-   approve / edit              reject
-        │                        │
-   execute（幂等 outbox）   回填 ToolMessage（含拒绝理由）
-        └───────────┬───────────┘
-                    ▼
-              agent（改写重问 / 最终答复）── 无 tool_calls ──► END
-                    └─ 审批轮数用尽 ──► give_up ──► END
+> 下图为系统架构与状态流转（GitHub 原生渲染 Mermaid）。
+
+```mermaid
+flowchart TD
+    U[用户请求] --> C{接入层}
+    C -->|CLI| CLI["cli.py<br/>ScriptedLLM / --llm real"]
+    C -->|HTTP| API["api.py<br/>FastAPI + SSE<br/>X-User-Id/Role → Principal"]
+
+    CLI --> G[build_graph 状态图]
+    API --> G
+
+    subgraph CORE["核心状态图 graph.py"]
+        A["agent_node<br/>LLM 起草 tool_calls<br/>guards: 限流 / 预算 / 成本"] -->|有 tool_calls 且未超轮数| P{"approval_gate<br/>interrupt 暂停"}
+        P -->|"principal_provider 注入身份<br/>风险分级 + 归一化敏感词"| D{人工决策}
+        D -->|approve / edit| E["execute_node<br/>事务性 outbox"]
+        D -->|reject| T["回填 ToolMessage<br/>含拒绝理由"]
+        E --> A
+        T --> A
+        A -->|无 tool_calls| END([END])
+        A -->|审批轮数用尽| GU[give_up_node] --> END
+    end
+
+    E --> O[("IdempotentOutbox<br/>SQLite 状态机<br/>pending → sending → sent / failed → sweep → dead")]
+    O --> TR["SmtpTransport / HttpTransport<br/>真实发信 + 幂等键"]
+    P -. 审计 .-> AU[("JsonlAuditLog / SqlAuditLog<br/>event_id 去重")]
+    E -. 审计 .-> AU
+    G -. 持久化 .-> CK[("checkpointer<br/>InMemory / SQLite / Postgres")]
 ```
 
 三种人工决策对齐官方 `HumanInTheLoopMiddleware`：
