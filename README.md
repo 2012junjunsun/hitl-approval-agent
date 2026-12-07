@@ -1,7 +1,10 @@
 # hitl-approval-agent
 
+[![CI](https://github.com/2012junjunsun/hitl-approval-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/2012junjunsun/hitl-approval-agent/actions/workflows/ci.yml)
+
 > LangGraph human-in-the-loop approval gateway for sensitive agent actions.
 > 一个「模型起草邮件 → 人工审批 → 才允许真正发送」的可中断、可恢复审批网关。
+> **2026-12-07 生产化加固已合并到 main**：事务性发件箱、可信审批身份、FastAPI/SSE 接口、限流与成本护栏。35 项离线测试 + 16 条黄金评测全绿，CI 双检查为分支保护必需项。
 
 所有命令默认在本仓库根目录执行。
 
@@ -48,9 +51,12 @@
 | 1 | `interrupt()` 之前只做纯计算 | 恢复时 LangGraph **从节点开头重跑**，暂停前的任何副作用都会重复；执行、审计全部放在暂停之后 |
 | 2 | 一个节点只调用一次 `interrupt()` | 多个中断按**索引**严格配对，条件跳过会错位；这里把多个 tool_call 打包成一张审批单，决策按 `tool_call_id` 匹配 |
 | 3 | 被拒绝也回填 `ToolMessage` | 模型必须收到每个 `tool_call_id` 的结果，否则会一直等待；拒绝理由是它"换内容重问"的唯一依据 |
-| 4 | `IdempotentOutbox`（SQLite 主键 + `INSERT OR IGNORE`） | 重放/网络重试不会把同一封邮件发两遍；`tool_call_id` 是天然幂等键 |
+| 4 | `IdempotentOutbox`（事务状态机 `pending → sending → sent / failed → sweep → dead`） | 重放/网络重试不会重复发送；发送失败不再「记录已落库但邮件丢失」，而是 `retry_scheduled` 补发、耗尽进死信；`tool_call_id` 是天然幂等键 |
 | 5 | `JsonlAuditLog` + `event_id` 去重 | 谁、哪个会话、哪一版参数、什么决定、结果如何，全程可追溯（合规要求） |
 | 6 | `max_approval_rounds` + `give_up` 节点 | 模型可能被连续拒绝后无限重试，必须止损并补齐所有未回答的 tool_calls |
+| 7 | `Principal` 由服务端注入（`principal_provider`） | 审批人身份不再由调用方自报；解析失败 fail-safe 降级 `viewer`，自称 `admin` 无法批高风险 |
+| 8 | `SqlAuditLog` 与 outbox 共享 SQLite 连接 | 消除审计与发件双写不一致窗口；`event_id` 唯一约束去重 |
+| 9 | `RateLimiter` / `TokenBudget` / `CostTracker` | 令牌桶限流、会话 token 预算与成本记账，默认零开销；防止费用失控 |
 
 另外：checkpointer 可切换到 `SqliteSaver` / `PostgresSaver`（未装 sqlite 依赖时明确警告并回退
 `InMemorySaver`，**不假装已持久化**）；`llm` / `outbox` / `audit` 全部依赖注入，测试用假模型，
@@ -71,14 +77,22 @@ hitl-approval-agent/
 ├── .env.example                  配置模板（只放变量名，不含密钥）
 ├── .gitignore                    .env / .env.* 均被忽略
 ├── src/hitl_approval/
-│   ├── models.py                 State、ApprovalRequest、ReviewDecision（pydantic 校验）
-│   ├── tools.py                  @tool 工具说明书 + 幂等发件箱 + 可替换发送通道
-│   ├── audit.py                  JSONL 审计日志（event_id 去重）
-│   ├── graph.py                  状态机、审批门、路由、checkpointer 工厂
-│   ├── llm.py                    真模型工厂（硅基流动 OpenAI 兼容接口 + .env 读取）
+│   ├── models.py                 State / ApprovalRequest / ReviewDecision / Principal（pydantic 校验）
+│   ├── tools.py                  @tool 工具说明书 + 事务性幂等发件箱（状态机 + sweep 补发）
+│   ├── transports.py             SMTP / HTTP 真实发送通道（重试 + 幂等键透传）
+│   ├── guards.py                 RateLimiter / TokenBudget / CostTracker
+│   ├── audit.py                  JSONL 与 SQLite 审计日志（event_id 去重，可共享连接）
+│   ├── graph.py                  状态机、审批门、路由、checkpointer 工厂、normalize_text
+│   ├── api.py                    FastAPI 审批服务（/runs、pending、resume、SSE）
+│   ├── llm.py                    真模型工厂（secret_provider + 环境变量/.env）
 │   └── cli.py                    演示入口（默认 ScriptedLLM，--llm real 切真模型）
 ├── tests/
-│   ├── test_graph.py             15 个 pytest 用例（全部离线、0 费用）
+│   ├── test_graph.py             原 15 个 pytest 用例（全部离线、0 费用）
+│   ├── test_outbox_prod.py        5 例：失败补发 / 死信 / 租约回收 / schema 迁移
+│   ├── test_principal_prod.py     3 例：自报身份被覆盖 / 真 admin / fail-safe
+│   ├── test_transports_prod.py    4 例：HTTP 重试与幂等键 / SMTP 重试 / 审计去重
+│   ├── test_api_prod.py           2 例：无身份 401 / 带身份返回审批单
+│   ├── test_guards_prod.py        6 例：归一化绕过 / 限流 / 预算 / 成本 / 密钥源
 │   ├── 测试代码精讲.md            测试代码逐行解析与评测集说明
 │   ├── 对话串讲与求职准备.md      项目全流程技术串讲
 │   └── 面试案例STAR与追问.md      工程案例复盘 + 代码锚点 + 技术追问
@@ -86,8 +100,10 @@ hitl-approval-agent/
 │   ├── golden.jsonl              黄金评测集 16 条样本（GS-001~016）
 │   ├── eval_runner.py            跑分器：--dump / 门禁 / --board 三种模式，复用同一套判分
 │   ├── langfuse_experiment.py    Langfuse 云端实验：--dry-run / --seed / 真实 experiment
+│   ├── observe_real_llm.py       真模型 observe run（只观察不判分，--dry-run 可离线自检）
 │   └── agent-study-interview-handbook/  评测方法参考资料
-└── .github/workflows/ci.yml      pytest + golden gate 双层 CI
+├── REFACTOR_P0_P2.md            生产化改造记录：问题清单、改动、验证与遗留限制
+└── .github/workflows/ci.yml      pytest + golden gate 双层 CI（分支保护必需检查）
 ```
 
 ---
@@ -130,6 +146,14 @@ uv run python -m hitl_approval.cli --decision edit      # 人工改收件人和�
 uv run python -m hitl_approval.cli --decision reject    # 拒绝 → agent 改稿重提 → 再批准
 uv run python -m hitl_approval.cli --interactive        # 每轮自己输入 a/e/r
 uv run python -m hitl_approval.cli --persist sqlite     # 持久化到 checkpoints.sqlite
+```
+
+HTTP 审批服务（`uv sync --all-extras` 已包含 `api` / `prod` 依赖组）：
+
+```bash
+uv run uvicorn hitl_approval.api:app --reload
+# POST /runs、GET /runs/{id}/pending、POST /runs/{id}/resume、GET /runs/{id}/events (SSE)
+# 身份头 X-User-Id / X-User-Role 仅为可运行骨架，上生产前必须替换为 JWT/SSO 验签
 ```
 
 跑测试（pytest 是唯一主线；本仓库已不含 `unittest.TestCase`，`unittest discover` 会收集到 0 个用例）:
@@ -212,10 +236,20 @@ uv run python -m hitl_approval.cli --llm real --model Qwen/Qwen3-8B \
 
 ---
 
-## 5. 实测结果（2026-11-10 首测，2026-11-23 复测，2026-12-01 增强复测；项目独立 .venv：Python 3.11.16 / langgraph 1.2.20）
+## 5. 实测结果（2026-11-10 首测，2026-11-23 / 12-01 复测，2026-12-07 生产化合并后 CI 复测；项目独立 .venv：Python 3.11.16 / langgraph 1.2.20）
 
 ```
-15 passed in 2.87s（pytest -q，全部 0 API 费用）
+35 passed（pytest -q，全部 0 API 费用）
+  ── 原 15 个：图行为 / 配置解析 / 动态风险 / 权限 / 超时 ──
+  ── 生产化新增 20 个 ──
+  test_outbox_prod.py     5 例：失败补发 / 重复不内联重发 / 死信 / 租约回收 / 旧库迁移
+  test_principal_prod.py  3 例：自报 admin 被覆盖 / 真 admin 可批 / 身份解析 fail-safe
+  test_transports_prod.py 4 例：HTTP 重试与幂等键 / 重试耗尽 / SMTP 重试 / SqlAuditLog 去重
+  test_api_prod.py        2 例：无身份 401 / 带身份返回审批单
+  test_guards_prod.py     6 例：归一化绕过 / 变形敏感词 / 限流 / 预算 / 成本 / 密钥源
+```
+
+CI：`pytest unit tests` 与 `golden eval gate` 两项均 success，且为 `main` 分支保护必需检查。
   ── 原有 11 个：图行为 / 配置解析 ──
   test_approve_sends_once_and_finishes
   test_reject_feeds_reason_back_and_agent_retries
@@ -294,6 +328,10 @@ CLI 三条路径实测：
 - Built a **16-case golden regression suite** and published it to **Langfuse** as a
   dataset-backed experiment, binding each run to `application_version` (git SHA),
   `cases_sha256` and `evaluator_version` for reproducible, third-party-verifiable evidence.
+- Rebuilt the outbox as a **transactional state machine** (`pending → sending → sent / failed → sweep → dead`) so a failed send is retried instead of silently lost; covered by 5 offline tests including schema migration.
+- Replaced self-reported approver roles with a server-injected **`Principal`**, fail-safe downgrading to `viewer` when identity parsing fails; a self-declared `admin` can no longer approve high-risk actions.
+- Added a **FastAPI/SSE approval service** (`/runs`, pending, resume, events) with real SMTP/HTTP transports and a shared-connection `SqlAuditLog`, moving the demo to a multi-user-capable skeleton.
+- Added **rate limiting, token budget and cost tracking** as zero-default-cost guards, plus NFKC text normalization so obfuscated sensitive phrases are still matched.
 
 ---
 
@@ -405,21 +443,17 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 
 ## 8. 已知限制 / 下一步
 
-- 默认仍是 `InMemorySaver`（进程重启无法恢复）；sqlite extra 已装好，加 `--persist sqlite`
-  即可写入 `checkpoints.sqlite`，生产建议 `PostgresSaver`。
-- CLI 里 `IdempotentOutbox()` 默认用 `:memory:`，幂等只在单进程内有效；跨进程恢复
-  需要传入落盘的 `IdempotentOutbox("outbox.sqlite")`（第 9 节验证用的就是这种）。
-- `ConsoleTransport` 只打印不真发邮件；换 SMTP / 邮件 SaaS 只需实现 `EmailTransport.send`。
-- 审批人是 CLI 输入、`reviewer_role` 随决策传入；下一步可接 FastAPI + SSE
-  （D12 的 `agent-service-toolkit` 骨架），把审批单按 `risk` 路由给不同负责人，
-  并从登录态注入 `reviewer_role`（当前是调用方自称，见下方安全限制）。
-- 目前只有一个敏感工具；`assess_risk()` 已按工具名分派，新增工具只需加基线规则。
-- **安全边界（当前范围内有意保留）**：`reviewer_role` 由调用方传入，没有认证来源校验，
-  调用方自称 `admin` 即可批高风险；敏感词匹配未做归一化（`请付 款`、拼音、`PAYMENT` 可绕过）；
-  audit 文件与 outbox 事务非原子，存在双写不一致窗口。这些是当前范围外、
-  但已识别并排定优先级的限制。
-- `--llm real` 的输出不可复现且会产生费用：**回归测试始终用 `ScriptedLLM`**，
-  真模型只用来观察行为，不拿它的随机输出当断言依据（这是 Agent 测试的常识）。
+**已修复（本次生产化）**：发信失败永久丢失、审批身份自报、`ConsoleTransport` 只打印、JSONL/outbox 双写不一致、敏感词未归一化——详见 `REFACTOR_P0_P2.md` 与上文 §2。
+
+**仍属 P1、尚未完成**：
+
+- outbox 与 checkpointer 默认仍是 `:memory:` / `InMemorySaver`；API 服务已用 SQLite，CLI 生产化需显式传路径。
+- `IdempotentOutbox` 使用 `check_same_thread=False`，多 worker 并发写需加 `threading.Lock()` 或改用 PostgreSQL。
+- 工具参数校验仍靠 `str()` 兜底：`subject=None` 会变成字符串 `"None"`，空收件人可通过；建议改用 Pydantic 模型校验。
+- API 身份头 `X-User-Id` / `X-User-Role` 是可运行骨架，生产必须替换为 JWT 验签或 SSO，否则可被伪造。
+- 敏感词归一化是启发式，拦不住拼音/同音字；高风险场景应接专业内容审核服务。
+- 真模型 observe run 仅做了 `--dry-run` 自检，未真跑（避免费用）；接 Langfuse 后需补真实 trace URL。
+- `--llm real` 输出不可复现且会产生费用：回归测试始终用 `ScriptedLLM`，真模型只用于观察行为，不拿随机输出当断言依据。
 
 ---
 
@@ -439,7 +473,8 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 
 安装后复测（全部在独立 `.venv` 内，0 API 费用）：
 
-- `pytest -q` → **15 passed in 2.87s**（2026-12-01 增强复测，含新增 4 个机制用例）；全部 `.py` 编译通过。
+- `pytest -q` → **35 passed**（2026-12-07 生产化合并后 CI 复测：原 15 + 新增 20）；全部 `.py` 编译通过。
+- **GitHub Actions**：`pytest unit tests` 与 `golden eval gate` 两项均 success，且已设为 `main` 分支保护必需检查。
 - `evals/eval_runner.py` → **16/16 PASS，pass rate 100%，门禁退出码 0**；看板模式退出码 0。
 - `evals/langfuse_experiment.py --dry-run` → **16/16 passed，平均字段通过率 100.00%**，
   metadata 绑定 `application_version=c251337…`、`cases_sha256=88e59932…`、
@@ -470,3 +505,19 @@ https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb0
 **真模型验证**：`--llm real --decision approve / reject` 都跑通完整闭环（结果见 §5），
 确认 `bind_tools` 在硅基流动可用、密钥从 Windows 用户级环境变量读取成功、
 启动日志只打印密钥长度不泄露内容。验证过程产生少量 API 费用；全部回归测试仍是 0 费用。
+
+---
+
+## 10. 生产化改造速览（2026-12-02 → 12-07 合并）
+
+| 维度 | 改造前 | 改造后 |
+|---|---|---|
+| 发信可靠性 | 先 commit 后 send，失败即永久丢失 | 状态机 + 租约回收 + 退避补发 + 死信；失败不再丢邮件 |
+| 审批身份 | 调用方在 resume 中自报 `reviewer_role` | 服务端 `Principal` 注入，解析失败降级 viewer，越权拒绝并审计 |
+| 发送通道 | 仅 `ConsoleTransport` 打印 | SMTP(STARTTLS/SSL) / HTTP(httpx) 真实通道，带幂等键与重试 |
+| 审计一致性 | JSONL 与 outbox 双写 | `SqlAuditLog` 共享 SQLite 连接，`event_id` 唯一约束去重 |
+| 接入方式 | 仅 CLI | FastAPI + SSE（`/runs` / pending / resume / events） |
+| 风控 | 静态工具风险 + 未归一化敏感词 | NFKC 归一化 + 令牌桶限流 + token 预算 + 成本记账 |
+| 测试 | 15 pytest + 16 golden | 35 pytest（+20 离线）+ 16 golden；CI 双检查为分支保护必需 |
+
+完整问题清单、逐文件改动与遗留工作见 [`REFACTOR_P0_P2.md`](REFACTOR_P0_P2.md)。
