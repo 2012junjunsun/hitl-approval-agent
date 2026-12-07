@@ -31,6 +31,20 @@ class ApprovalRequest(BaseModel):
     summary: str = Field(default="", description="给人看的一句话摘要")
 
 
+class Principal(BaseModel):
+    """可信身份主体：由服务端从登录态（JWT / 企业 SSO）解析，不能由调用方在请求里自报。
+
+    生产化改造（2026-12-02，P0-②）：
+    原实现里 reviewer_role 是决策字典里的普通字段，调用方填 "admin" 就能批高风险。
+    Principal 把"谁在批、什么角色、角色从哪来"绑定成一个对象，由服务端注入。
+    source 用于审计追溯：jwt / sso / dev / unspecified。
+    """
+
+    user_id: str
+    role: str = "viewer"          # viewer / reviewer / admin；未知角色 fail-safe 为 viewer
+    source: str = "unspecified"   # 身份来源，便于审计判断可信度
+
+
 class ReviewDecision(BaseModel):
     """人工给出的决策。三种动作对齐官方 HITL 中间件的 approve/edit/reject。"""
 
