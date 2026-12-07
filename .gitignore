@@ -17,3 +17,5 @@ build/
 .pytest_cache/
 report.json
 *.log
+# 面试题库"阅读版"是本地学习改写稿，不纳入生产化 PR；原文版仍在仓库中
+evals/agent-study-interview-handbook/*-阅读版.md
