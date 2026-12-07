@@ -2,9 +2,11 @@
 
 [![CI](https://github.com/2012junjunsun/hitl-approval-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/2012junjunsun/hitl-approval-agent/actions/workflows/ci.yml)
 
-> LangGraph human-in-the-loop approval gateway for sensitive agent actions.
-> 一个「模型起草邮件 → 人工审批 → 才允许真正发送」的可中断、可恢复审批网关。
-> **2026-12-07 生产化加固已合并到 main**：事务性发件箱、可信审批身份、FastAPI/SSE 接口、限流与成本护栏。35 项离线测试 + 16 条黄金评测全绿，CI 双检查为分支保护必需项。
+> **业务价值**：让 AI 只能"起草"敏感操作，真正的执行必须经过人工 approve / edit / reject——在保留 Agent 效率的同时，把"发邮件、付款"这类不可逆动作关进可审计、可恢复、可幂等的审批闸门。
+
+**技术栈**：Python 3.11 · LangGraph 1.2 · LangChain Core · Pydantic 2 · FastAPI + SSE · SQLite · SMTP/HTTP · pytest · Langfuse
+
+**量化成果**：35 个离线测试全绿（0 API 费用）· 16/16 黄金评测通过 · 2 项 CI 必需检查全绿 · 修复 2 个 P0 缺陷（邮件永久丢失 / 审批身份自报）· 新增 20 个生产化测试
 
 所有命令默认在本仓库根目录执行。
 
