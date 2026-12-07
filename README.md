@@ -103,7 +103,6 @@ hitl-approval-agent/
 │   ├── eval_runner.py            跑分器：--dump / 门禁 / --board 三种模式，复用同一套判分
 │   ├── langfuse_experiment.py    Langfuse 云端实验：--dry-run / --seed / 真实 experiment
 │   ├── observe_real_llm.py       真模型 observe run（只观察不判分，--dry-run 可离线自检）
-│   └── agent-study-interview-handbook/  评测方法参考资料
 ├── REFACTOR_P0_P2.md            生产化改造记录：问题清单、改动、验证与遗留限制
 └── .github/workflows/ci.yml      pytest + golden gate 双层 CI（分支保护必需检查）
 ```
