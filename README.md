@@ -422,7 +422,7 @@ result = dataset.run_experiment(
 **Run URL 的四段结构**：
 
 ```
-https://cloud.langfuse.com / project/cmx4fxowp... / datasets/cmx4gsvyb... / runs/fad9ff0b-...
+https://cloud.langfuse.com / project/cmx4fxowp... / datasets/cmx4gsvyb... / runs/caa7f0b5-...
    ① 云端主机            ② 项目 ID            ③ 题库 ID            ④ Run ID (UUID)
 ```
 
@@ -433,7 +433,7 @@ https://cloud.langfuse.com / project/cmx4fxowp... / datasets/cmx4gsvyb... / runs
    这里直接标出 `want=1 got=2`，把结论还原成证据。
 
 **当前证据（16 条样本，两项分数均 1.000）**：
-https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb017xad0k02rrdr0o/runs/fad9ff0b-504a-4c3f-bab4-e5593de8d20c
+https://cloud.langfuse.com/project/cmx4fxowp00u3ad0m4n0g73jm/datasets/cmx4gsvyb017xad0k02rrdr0o/runs/caa7f0b5-95ed-4847-9361-20a7e4916d2e
 
 **一个诚实的限制**：当前跑的是假模型，trace 里记录的是 task/evaluator 的执行和字段判定，
 没有真实 LLM 的思考过程、token 和延迟。所以 Langfuse 的"录像"价值目前只兑现了
